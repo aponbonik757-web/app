@@ -1,0 +1,336 @@
+package com.shiftledger.focus
+
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+class FocusGuardService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "shiftledger_focus_channel"
+        const val NOTIFICATION_ID = 2001
+
+        const val ACTION_START = "com.shiftledger.focus.START"
+        const val ACTION_VIOLATION = "com.shiftledger.focus.VIOLATION"
+        const val ACTION_STOP = "com.shiftledger.focus.STOP"
+        const val ACTION_STATUS_BROADCAST = "com.shiftledger.focus.STATUS_BROADCAST"
+
+        const val EXTRA_BASE_URL = "base_url"
+        const val EXTRA_TOKEN = "token"
+        const val EXTRA_REASON = "reason"
+        const val EXTRA_STATE = "state"
+
+        private const val MAX_CONSECUTIVE_NETWORK_FAILURES = 8
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private enum class PostResult {
+        OK,
+        REJECTED,
+        NETWORK_ERROR
+    }
+
+    private val executor = Executors.newSingleThreadScheduledExecutor()
+    private var heartbeatFuture: ScheduledFuture<*>? = null
+    private var lockCheckFuture: ScheduledFuture<*>? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private var baseUrl: String = ""
+    private var token: String = ""
+    private var violated: Boolean = false
+    private var consecutiveFailures: Int = 0
+    @Volatile
+    private var sawLockedScreen: Boolean = false
+
+    private val systemLockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isRunning || violated) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    sawLockedScreen = true
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    triggerViolation("Phone unlocked during active shift")
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    checkUnlockState()
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(systemLockReceiver, filter, RECEIVER_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(systemLockReceiver, filter)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                baseUrl = intent.getStringExtra(EXTRA_BASE_URL)?.trimEnd('/') ?: ""
+                token = intent.getStringExtra(EXTRA_TOKEN) ?: ""
+                violated = false
+                sawLockedScreen = false
+                consecutiveFailures = 0
+                if (baseUrl.isEmpty() || token.isEmpty()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startForeground(NOTIFICATION_ID, buildNotification("Phone Focus Active — Lock screen allowed"))
+                acquireLocks()
+                isRunning = true
+                broadcastState("locked", "")
+                startLockAndHeartbeat()
+            }
+            ACTION_VIOLATION -> {
+                val reason = intent.getStringExtra(EXTRA_REASON) ?: "Left ShiftLedger Focus"
+                triggerViolation(reason)
+            }
+            ACTION_STOP -> {
+                stopGuard()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun checkUnlockState() {
+        if (!isRunning || violated) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val lockedNow = km.isKeyguardLocked || !pm.isInteractive
+
+        if (lockedNow) {
+            sawLockedScreen = true
+            return
+        }
+
+        if (sawLockedScreen && !km.isKeyguardLocked && pm.isInteractive) {
+            triggerViolation("Phone unlocked during active shift")
+        }
+    }
+
+    private fun startLockAndHeartbeat() {
+        heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+
+        executor.execute {
+            val res = postJson("$baseUrl/phone-focus/event", JSONObject().apply {
+                put("token", token)
+                put("event", "lock")
+                put("reason", "Android Companion Focus Lock started")
+            })
+            if (res == PostResult.REJECTED) {
+                triggerViolation("QR code expired. Generate a fresh QR on your PC.")
+            } else if (res == PostResult.NETWORK_ERROR) {
+                triggerViolation("Could not reach ShiftLedger PC (check Wi-Fi)")
+            }
+        }
+
+        // Keep connection alive while locked; only stop if PC explicitly rejects token
+        heartbeatFuture = executor.scheduleAtFixedRate({
+            if (!isRunning || violated) return@scheduleAtFixedRate
+            val res = postJson("$baseUrl/phone-focus/heartbeat", JSONObject().apply {
+                put("token", token)
+            })
+            if (res == PostResult.REJECTED) {
+                triggerViolation("QR session expired on PC")
+            }
+        }, 5, 5, TimeUnit.SECONDS)
+
+        // Fast 500ms unlock check so unlocking triggers PC pause within ~1 second
+        lockCheckFuture = executor.scheduleAtFixedRate({
+            checkUnlockState()
+        }, 500, 500, TimeUnit.MILLISECONDS)
+    }
+
+    private fun triggerViolation(reason: String) {
+        if (violated) return
+        violated = true
+        isRunning = false
+        heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+
+        val currentBase = baseUrl
+        val currentToken = token
+        executor.execute {
+            if (currentBase.isNotEmpty() && currentToken.isNotEmpty()) {
+                for (attempt in 1..4) {
+                    val res = postJson("$currentBase/phone-focus/event", JSONObject().apply {
+                        put("token", currentToken)
+                        put("event", "violation")
+                        put("reason", reason)
+                    })
+                    if (res == PostResult.OK || res == PostResult.REJECTED) break
+                    try { Thread.sleep(300) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        broadcastState("violated", reason)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        releaseLocks()
+        stopSelf()
+    }
+
+    private fun stopGuard() {
+        isRunning = false
+        heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        releaseLocks()
+        broadcastState("idle", "")
+        stopSelf()
+    }
+
+    private fun postJson(urlStr: String, body: JSONObject): PostResult {
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 6000
+                readTimeout = 6000
+                doOutput = true
+                useCaches = false
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Connection", "close")
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(body.toString())
+            }
+            val code = conn.responseCode
+            val responseText = runCatching {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()
+                    ?.readText()
+                    .orEmpty()
+            }.getOrDefault("")
+            conn.disconnect()
+
+            if (code == 403 || responseText.contains("\"ok\":false")) {
+                PostResult.REJECTED
+            } else if (code in 200..299) {
+                PostResult.OK
+            } else {
+                PostResult.NETWORK_ERROR
+            }
+        } catch (_: Exception) {
+            PostResult.NETWORK_ERROR
+        }
+    }
+
+    private fun broadcastState(state: String, reason: String) {
+        sendBroadcast(Intent(ACTION_STATUS_BROADCAST).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATE, state)
+            putExtra(EXTRA_REASON, reason)
+        })
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ShiftLedger::FocusWakeLock")
+            wakeLock?.acquire(12 * 60 * 60 * 1000L)
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "ShiftLedger::FocusWifiLock")
+            wifiLock?.acquire()
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "ShiftLedger Focus Lock",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps ShiftLedger phone focus active while screen is locked"
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("ShiftLedger Focus Active")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(systemLockReceiver)
+        } catch (_: Exception) {
+        }
+        heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+        releaseLocks()
+        executor.shutdownNow()
+        isRunning = false
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
