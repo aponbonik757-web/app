@@ -1,5 +1,6 @@
 package com.shiftledger.focus
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -44,16 +45,28 @@ class FocusGuardService : Service() {
 
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private var heartbeatFuture: ScheduledFuture<*>? = null
+    private var lockCheckFuture: ScheduledFuture<*>? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var baseUrl: String = ""
     private var token: String = ""
     private var violated: Boolean = false
+    @Volatile
+    private var sawLockedScreen: Boolean = false
 
-    private val unlockReceiver = object : BroadcastReceiver() {
+    private val systemLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_USER_PRESENT && isRunning && !violated) {
-                triggerViolation("Phone unlocked during active shift")
+            if (!isRunning || violated) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    sawLockedScreen = true
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    triggerViolation("Phone unlocked during active shift")
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    checkUnlockState()
+                }
             }
         }
     }
@@ -61,12 +74,16 @@ class FocusGuardService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(unlockReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(systemLockReceiver, filter, RECEIVER_EXPORTED)
         } else {
             @Suppress("DEPRECATION")
-            registerReceiver(unlockReceiver, filter)
+            registerReceiver(systemLockReceiver, filter)
         }
     }
 
@@ -76,6 +93,7 @@ class FocusGuardService : Service() {
                 baseUrl = intent.getStringExtra(EXTRA_BASE_URL)?.trimEnd('/') ?: ""
                 token = intent.getStringExtra(EXTRA_TOKEN) ?: ""
                 violated = false
+                sawLockedScreen = false
                 if (baseUrl.isEmpty() || token.isEmpty()) {
                     stopSelf()
                     return START_NOT_STICKY
@@ -97,8 +115,26 @@ class FocusGuardService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun checkUnlockState() {
+        if (!isRunning || violated) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val lockedNow = km.isKeyguardLocked || !pm.isInteractive
+
+        if (lockedNow) {
+            sawLockedScreen = true
+            return
+        }
+
+        if (sawLockedScreen && !km.isKeyguardLocked && pm.isInteractive) {
+            triggerViolation("Phone unlocked during active shift")
+        }
+    }
+
     private fun startLockAndHeartbeat() {
         heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+
         executor.execute {
             val ok = postJson("$baseUrl/phone-focus/event", JSONObject().apply {
                 put("token", token)
@@ -119,6 +155,11 @@ class FocusGuardService : Service() {
                 triggerViolation("QR session expired or disconnected from PC")
             }
         }, 4, 4, TimeUnit.SECONDS)
+
+        // Reliable 1.5s poll so unlock is caught on all OEM ROMs (even swipe-to-unlock or fingerprint)
+        lockCheckFuture = executor.scheduleAtFixedRate({
+            checkUnlockState()
+        }, 1500, 1500, TimeUnit.MILLISECONDS)
     }
 
     private fun triggerViolation(reason: String) {
@@ -126,6 +167,7 @@ class FocusGuardService : Service() {
         violated = true
         isRunning = false
         heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
 
         val currentBase = baseUrl
         val currentToken = token
@@ -148,6 +190,7 @@ class FocusGuardService : Service() {
     private fun stopGuard() {
         isRunning = false
         heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         releaseWakeLock()
         broadcastState("idle", "")
@@ -235,10 +278,11 @@ class FocusGuardService : Service() {
 
     override fun onDestroy() {
         try {
-            unregisterReceiver(unlockReceiver)
+            unregisterReceiver(systemLockReceiver)
         } catch (_: Exception) {
         }
         heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
         releaseWakeLock()
         executor.shutdownNow()
         isRunning = false
