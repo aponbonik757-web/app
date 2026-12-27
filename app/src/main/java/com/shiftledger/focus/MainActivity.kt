@@ -2,7 +2,9 @@ package com.shiftledger.focus
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -10,6 +12,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -24,14 +29,25 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusBadge: TextView
     private lateinit var statusDetail: TextView
+    private lateinit var enableAdminBtn: Button
     private lateinit var scanQrBtn: Button
     private lateinit var connectUrlBtn: Button
     private lateinit var stopFocusBtn: Button
     private lateinit var manualUrlInput: EditText
 
+    private lateinit var dpm: DevicePolicyManager
+    private lateinit var adminComponent: ComponentName
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents ?: return@registerForActivityResult
         handleScannedUrl(contents)
+    }
+
+    private val adminLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshAdminButton()
     }
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -51,8 +67,12 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        adminComponent = ComponentName(this, ShiftLedgerDeviceAdminReceiver::class.java)
+
         statusBadge = findViewById(R.id.statusBadge)
         statusDetail = findViewById(R.id.statusDetail)
+        enableAdminBtn = findViewById(R.id.enableAdminBtn)
         scanQrBtn = findViewById(R.id.scanQrBtn)
         connectUrlBtn = findViewById(R.id.connectUrlBtn)
         stopFocusBtn = findViewById(R.id.stopFocusBtn)
@@ -68,7 +88,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        enableAdminBtn.setOnClickListener {
+            requestDeviceAdmin()
+        }
+
         scanQrBtn.setOnClickListener {
+            if (!dpm.isAdminActive(adminComponent)) {
+                requestDeviceAdmin()
+                return@setOnClickListener
+            }
             val options = ScanOptions().apply {
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 setPrompt("Scan the ShiftLedger Phone Focus QR on your PC")
@@ -92,11 +120,29 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
+        refreshAdminButton()
         updateUi(if (FocusGuardService.isRunning) "locked" else "idle", "")
+    }
+
+    private fun requestDeviceAdmin() {
+        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+            putExtra(
+                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Allows ShiftLedger Focus to automatically lock your phone screen right after scanning the PC QR code."
+            )
+        }
+        adminLauncher.launch(intent)
+    }
+
+    private fun refreshAdminButton() {
+        val active = dpm.isAdminActive(adminComponent)
+        enableAdminBtn.visibility = if (active) View.GONE else View.VISIBLE
     }
 
     override fun onResume() {
         super.onResume()
+        refreshAdminButton()
         val filter = IntentFilter(FocusGuardService.ACTION_STATUS_BROADCAST)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -121,14 +167,19 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         if (!FocusGuardService.isRunning || isChangingConfigurations) return
 
-        // Distinguish screen lock (keep running!) from leaving to another app while unlocked (pause!)
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        if (!km.isKeyguardLocked) {
-            startService(Intent(this, FocusGuardService::class.java).apply {
-                action = FocusGuardService.ACTION_VIOLATION
-                putExtra(FocusGuardService.EXTRA_REASON, "Left ShiftLedger Focus while phone unlocked")
-            })
-        }
+        // Wait 450ms so DevicePolicyManager.lockNow() / power-button state settles before checking
+        mainHandler.postDelayed({
+            if (!FocusGuardService.isRunning) return@postDelayed
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val screenStillAwake = pm.isInteractive
+            if (!km.isKeyguardLocked && screenStillAwake) {
+                startService(Intent(this, FocusGuardService::class.java).apply {
+                    action = FocusGuardService.ACTION_VIOLATION
+                    putExtra(FocusGuardService.EXTRA_REASON, "Left ShiftLedger Focus while phone unlocked")
+                })
+            }
+        }, 450)
     }
 
     private fun handleScannedUrl(rawUrl: String) {
@@ -151,6 +202,15 @@ class MainActivity : AppCompatActivity() {
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         updateUi("locked", "")
+
+        // Automatically lock the phone screen right after sending the lock handshake
+        if (dpm.isAdminActive(adminComponent)) {
+            mainHandler.postDelayed({
+                if (FocusGuardService.isRunning) {
+                    runCatching { dpm.lockNow() }
+                }
+            }, 650)
+        }
     }
 
     private fun updateUi(state: String, reason: String) {
@@ -159,7 +219,8 @@ class MainActivity : AppCompatActivity() {
                 statusBadge.text = "FOCUS LOCKED"
                 statusBadge.setTextColor(0xFF34D399.toInt())
                 statusDetail.text =
-                    "You can lock your phone screen now — your PC shift will stay running. Unlocking the phone or leaving this app will immediately pause your PC shift."
+                    "Phone screen is locked for your work shift. Unlocking the phone will immediately pause your PC shift."
+                enableAdminBtn.visibility = View.GONE
                 scanQrBtn.visibility = View.GONE
                 manualUrlInput.visibility = View.GONE
                 connectUrlBtn.visibility = View.GONE
@@ -171,6 +232,7 @@ class MainActivity : AppCompatActivity() {
                 statusDetail.text =
                     (if (reason.isNotEmpty()) "$reason. " else "") +
                         "Scan a fresh QR code on your PC to resume."
+                refreshAdminButton()
                 scanQrBtn.visibility = View.VISIBLE
                 manualUrlInput.visibility = View.VISIBLE
                 connectUrlBtn.visibility = View.VISIBLE
@@ -180,7 +242,8 @@ class MainActivity : AppCompatActivity() {
                 statusBadge.text = "READY TO SCAN"
                 statusBadge.setTextColor(0xFFFBBF24.toInt())
                 statusDetail.text =
-                    "Connect to the same Wi-Fi as your PC, then scan the ShiftLedger Phone Focus QR code."
+                    "Connect to the same Wi-Fi as your PC, enable Auto Screen Lock, then scan the ShiftLedger Phone Focus QR code."
+                refreshAdminButton()
                 scanQrBtn.visibility = View.VISIBLE
                 manualUrlInput.visibility = View.VISIBLE
                 connectUrlBtn.visibility = View.VISIBLE
