@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -102,6 +103,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        requestBatteryExemptionIfNeeded()
+
         enableAdminBtn.setOnClickListener {
             requestDeviceAdmin()
         }
@@ -136,6 +139,17 @@ class MainActivity : AppCompatActivity() {
 
         refreshAdminButton()
         updateUi(if (FocusGuardService.isRunning) "locked" else "idle", "")
+    }
+
+    private fun requestBatteryExemptionIfNeeded() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            }
+        }
     }
 
     private fun requestDeviceAdmin() {

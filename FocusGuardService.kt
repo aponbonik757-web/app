@@ -39,7 +39,11 @@ class FocusGuardService : Service() {
         const val EXTRA_REASON = "reason"
         const val EXTRA_STATE = "state"
 
-        private const val MAX_CONSECUTIVE_NETWORK_FAILURES = 8
+        private const val PREFS_NAME = "shiftledger_focus_prefs"
+        private const val KEY_ACTIVE = "active"
+        private const val KEY_BASE_URL = "base_url"
+        private const val KEY_TOKEN = "token"
+        private const val KEY_SAW_LOCK = "saw_lock"
 
         @Volatile
         var isRunning: Boolean = false
@@ -65,7 +69,6 @@ class FocusGuardService : Service() {
     private var baseUrl: String = ""
     private var token: String = ""
     private var violated: Boolean = false
-    private var consecutiveFailures: Int = 0
     @Volatile
     private var sawLockedScreen: Boolean = false
 
@@ -74,8 +77,7 @@ class FocusGuardService : Service() {
             if (!isRunning || violated) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    sawLockedScreen = true
-                    hasSeenLock = true
+                    markLockedSeen()
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     triggerViolation("Phone unlocked during active shift")
@@ -85,6 +87,32 @@ class FocusGuardService : Service() {
                 }
             }
         }
+    }
+
+    private fun markLockedSeen() {
+        sawLockedScreen = true
+        hasSeenLock = true
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SAW_LOCK, true)
+            .apply()
+    }
+
+    private fun saveSessionPrefs(active: Boolean, url: String, tok: String, sawLock: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACTIVE, active)
+            .putString(KEY_BASE_URL, url)
+            .putString(KEY_TOKEN, tok)
+            .putBoolean(KEY_SAW_LOCK, sawLock)
+            .apply()
+    }
+
+    private fun clearSessionPrefs() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
     }
 
     override fun onCreate() {
@@ -104,18 +132,51 @@ class FocusGuardService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // Handle OS restart of killed sticky service
+        if (intent == null) {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val wasActive = prefs.getBoolean(KEY_ACTIVE, false)
+            val savedUrl = prefs.getString(KEY_BASE_URL, "").orEmpty()
+            val savedToken = prefs.getString(KEY_TOKEN, "").orEmpty()
+            val savedSawLock = prefs.getBoolean(KEY_SAW_LOCK, false)
+
+            if (!wasActive || savedUrl.isEmpty() || savedToken.isEmpty()) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            baseUrl = savedUrl
+            token = savedToken
+            violated = false
+            sawLockedScreen = savedSawLock
+            hasSeenLock = savedSawLock
+            isRunning = true
+
+            startForeground(NOTIFICATION_ID, buildNotification("Phone Focus Active — Lock screen allowed"))
+            acquireLocks()
+
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (savedSawLock && !km.isKeyguardLocked && pm.isInteractive) {
+                triggerViolation("Phone unlocked during active shift")
+            } else {
+                startTimersOnly()
+            }
+            return START_STICKY
+        }
+
+        when (intent.action) {
             ACTION_START -> {
                 baseUrl = intent.getStringExtra(EXTRA_BASE_URL)?.trimEnd('/') ?: ""
                 token = intent.getStringExtra(EXTRA_TOKEN) ?: ""
                 violated = false
                 sawLockedScreen = false
                 hasSeenLock = false
-                consecutiveFailures = 0
                 if (baseUrl.isEmpty() || token.isEmpty()) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                saveSessionPrefs(true, baseUrl, token, false)
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting to ShiftLedger PC..."))
                 acquireLocks()
                 isRunning = true
@@ -130,7 +191,16 @@ class FocusGuardService : Service() {
                 stopGuard()
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!isRunning || violated) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!km.isKeyguardLocked) {
+            triggerViolation("ShiftLedger Focus app closed from recents")
+        }
     }
 
     private fun checkUnlockState() {
@@ -140,8 +210,7 @@ class FocusGuardService : Service() {
         val lockedNow = km.isKeyguardLocked || !pm.isInteractive
 
         if (lockedNow) {
-            sawLockedScreen = true
-            hasSeenLock = true
+            if (!sawLockedScreen) markLockedSeen()
             return
         }
 
@@ -173,9 +242,18 @@ class FocusGuardService : Service() {
             }
         }
 
-        // Keep connection alive while locked; only stop if PC explicitly rejects token
+        startTimersOnly()
+    }
+
+    private fun startTimersOnly() {
+        heartbeatFuture?.cancel(false)
+        lockCheckFuture?.cancel(false)
+
+        // Keep connection alive while locked; also check unlock state on every heartbeat
         heartbeatFuture = executor.scheduleAtFixedRate({
             if (!isRunning || violated) return@scheduleAtFixedRate
+            checkUnlockState()
+            if (violated) return@scheduleAtFixedRate
             val res = postJson("$baseUrl/phone-focus/heartbeat", JSONObject().apply {
                 put("token", token)
             })
@@ -195,6 +273,7 @@ class FocusGuardService : Service() {
         violated = true
         isRunning = false
         hasSeenLock = false
+        clearSessionPrefs()
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
 
@@ -232,6 +311,8 @@ class FocusGuardService : Service() {
 
     private fun stopGuard() {
         isRunning = false
+        hasSeenLock = false
+        clearSessionPrefs()
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
