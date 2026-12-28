@@ -110,10 +110,10 @@ class FocusGuardService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startForeground(NOTIFICATION_ID, buildNotification("Phone Focus Active — Lock screen allowed"))
+                startForeground(NOTIFICATION_ID, buildNotification("Connecting to ShiftLedger PC..."))
                 acquireLocks()
                 isRunning = true
-                broadcastState("locked", "")
+                broadcastState("connecting", "")
                 startLockAndHeartbeat()
             }
             ACTION_VIOLATION -> {
@@ -153,10 +153,16 @@ class FocusGuardService : Service() {
                 put("event", "lock")
                 put("reason", "Android Companion Focus Lock started")
             })
-            if (res == PostResult.REJECTED) {
+            if (res == PostResult.OK) {
+                if (isRunning && !violated) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(NOTIFICATION_ID, buildNotification("Phone Focus Active — Lock screen allowed"))
+                    broadcastState("locked", "")
+                }
+            } else if (res == PostResult.REJECTED) {
                 triggerViolation("QR code expired. Generate a fresh QR on your PC.")
-            } else if (res == PostResult.NETWORK_ERROR) {
-                triggerViolation("Could not reach ShiftLedger PC (check Wi-Fi)")
+            } else {
+                triggerViolation("Cannot reach PC ($baseUrl). Check same Wi-Fi & Windows Firewall.")
             }
         }
 
