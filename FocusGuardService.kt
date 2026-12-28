@@ -192,24 +192,29 @@ class FocusGuardService : Service() {
 
         val currentBase = baseUrl
         val currentToken = token
-        executor.execute {
-            if (currentBase.isNotEmpty() && currentToken.isNotEmpty()) {
-                for (attempt in 1..4) {
-                    val res = postJson("$currentBase/phone-focus/event", JSONObject().apply {
-                        put("token", currentToken)
-                        put("event", "violation")
-                        put("reason", reason)
-                    })
-                    if (res == PostResult.OK || res == PostResult.REJECTED) break
-                    try { Thread.sleep(300) } catch (_: Exception) {}
-                }
-            }
-        }
 
         broadcastState("violated", reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
         releaseLocks()
-        stopSelf()
+
+        // Send violation on a dedicated thread and only call stopSelf() AFTER the HTTP POST completes
+        Thread {
+            try {
+                if (currentBase.isNotEmpty() && currentToken.isNotEmpty()) {
+                    for (attempt in 1..5) {
+                        val res = postJson("$currentBase/phone-focus/event", JSONObject().apply {
+                            put("token", currentToken)
+                            put("event", "violation")
+                            put("reason", reason)
+                        })
+                        if (res == PostResult.OK || res == PostResult.REJECTED) break
+                        try { Thread.sleep(300) } catch (_: Exception) {}
+                    }
+                }
+            } finally {
+                stopSelf()
+            }
+        }.start()
     }
 
     private fun stopGuard() {
@@ -333,7 +338,7 @@ class FocusGuardService : Service() {
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
         releaseLocks()
-        executor.shutdownNow()
+        executor.shutdown()
         isRunning = false
         super.onDestroy()
     }
