@@ -165,7 +165,15 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(statusReceiver, filter)
         }
         if (FocusGuardService.isRunning) {
-            updateUi("locked", "")
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            if (FocusGuardService.hasSeenLock && !km.isKeyguardLocked) {
+                startService(Intent(this, FocusGuardService::class.java).apply {
+                    action = FocusGuardService.ACTION_VIOLATION
+                    putExtra(FocusGuardService.EXTRA_REASON, "Phone unlocked during active shift")
+                })
+            } else {
+                updateUi("locked", "")
+            }
         }
     }
 

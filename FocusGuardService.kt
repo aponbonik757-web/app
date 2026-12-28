@@ -44,6 +44,10 @@ class FocusGuardService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var hasSeenLock: Boolean = false
+            private set
     }
 
     private enum class PostResult {
@@ -71,6 +75,7 @@ class FocusGuardService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     sawLockedScreen = true
+                    hasSeenLock = true
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     triggerViolation("Phone unlocked during active shift")
@@ -105,6 +110,7 @@ class FocusGuardService : Service() {
                 token = intent.getStringExtra(EXTRA_TOKEN) ?: ""
                 violated = false
                 sawLockedScreen = false
+                hasSeenLock = false
                 consecutiveFailures = 0
                 if (baseUrl.isEmpty() || token.isEmpty()) {
                     stopSelf()
@@ -135,6 +141,7 @@ class FocusGuardService : Service() {
 
         if (lockedNow) {
             sawLockedScreen = true
+            hasSeenLock = true
             return
         }
 
@@ -187,6 +194,7 @@ class FocusGuardService : Service() {
         if (violated) return
         violated = true
         isRunning = false
+        hasSeenLock = false
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
 
@@ -194,24 +202,29 @@ class FocusGuardService : Service() {
         val currentToken = token
 
         broadcastState("violated", reason)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        releaseLocks()
 
-        // Send violation on a dedicated thread and only call stopSelf() AFTER the HTTP POST completes
+        // Keep Foreground Service + WakeLock + WifiLock alive UNTIL PC receives violation!
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification("Phone unlocked — pausing PC shift..."))
+        }
+
         Thread {
             try {
                 if (currentBase.isNotEmpty() && currentToken.isNotEmpty()) {
-                    for (attempt in 1..5) {
+                    for (attempt in 1..12) {
                         val res = postJson("$currentBase/phone-focus/event", JSONObject().apply {
                             put("token", currentToken)
                             put("event", "violation")
                             put("reason", reason)
                         })
                         if (res == PostResult.OK || res == PostResult.REJECTED) break
-                        try { Thread.sleep(300) } catch (_: Exception) {}
+                        try { Thread.sleep(1000) } catch (_: Exception) {}
                     }
                 }
             } finally {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                releaseLocks()
                 stopSelf()
             }
         }.start()
@@ -340,6 +353,7 @@ class FocusGuardService : Service() {
         releaseLocks()
         executor.shutdown()
         isRunning = false
+        hasSeenLock = false
         super.onDestroy()
     }
 
