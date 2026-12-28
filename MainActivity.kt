@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusBadge: TextView
     private lateinit var statusDetail: TextView
     private lateinit var enableAdminBtn: Button
+    private lateinit var enableBatteryBtn: Button
     private lateinit var scanQrBtn: Button
     private lateinit var connectUrlBtn: Button
     private lateinit var stopFocusBtn: Button
@@ -88,6 +89,7 @@ class MainActivity : AppCompatActivity() {
         statusBadge = findViewById(R.id.statusBadge)
         statusDetail = findViewById(R.id.statusDetail)
         enableAdminBtn = findViewById(R.id.enableAdminBtn)
+        enableBatteryBtn = findViewById(R.id.enableBatteryBtn)
         scanQrBtn = findViewById(R.id.scanQrBtn)
         connectUrlBtn = findViewById(R.id.connectUrlBtn)
         stopFocusBtn = findViewById(R.id.stopFocusBtn)
@@ -107,6 +109,10 @@ class MainActivity : AppCompatActivity() {
 
         enableAdminBtn.setOnClickListener {
             requestDeviceAdmin()
+        }
+
+        enableBatteryBtn.setOnClickListener {
+            requestBatteryExemption()
         }
 
         scanQrBtn.setOnClickListener {
@@ -142,12 +148,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestBatteryExemptionIfNeeded() {
+        // Handled via dedicated button so Android 13+ notification dialog never blocks it
+        refreshAdminButton()
+    }
+
+    private fun requestBatteryExemption() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            refreshAdminButton()
+            return
+        }
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            })
+        }.isSuccess
+        if (!opened) {
             runCatching {
-                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                })
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
     }
@@ -166,6 +184,9 @@ class MainActivity : AppCompatActivity() {
     private fun refreshAdminButton() {
         val active = dpm.isAdminActive(adminComponent)
         enableAdminBtn.visibility = if (active) View.GONE else View.VISIBLE
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
+        enableBatteryBtn.visibility = if (batteryOk) View.GONE else View.VISIBLE
     }
 
     override fun onResume() {
@@ -249,6 +270,7 @@ class MainActivity : AppCompatActivity() {
                 statusDetail.text =
                     "Linking with ShiftLedger PC. Phone will lock automatically once PC confirms..."
                 enableAdminBtn.visibility = View.GONE
+                enableBatteryBtn.visibility = View.GONE
                 scanQrBtn.visibility = View.GONE
                 manualUrlInput.visibility = View.GONE
                 connectUrlBtn.visibility = View.GONE
@@ -260,6 +282,7 @@ class MainActivity : AppCompatActivity() {
                 statusDetail.text =
                     "Phone screen is locked for your work shift. Unlocking the phone will immediately pause your PC shift."
                 enableAdminBtn.visibility = View.GONE
+                enableBatteryBtn.visibility = View.GONE
                 scanQrBtn.visibility = View.GONE
                 manualUrlInput.visibility = View.GONE
                 connectUrlBtn.visibility = View.GONE

@@ -11,6 +11,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -47,6 +50,10 @@ class FocusGuardService : Service() {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_TOKEN = "token"
         private const val KEY_SAW_LOCK = "saw_lock"
+
+        private const val FIRESTORE_PATCH_BASE =
+            "https://firestore.googleapis.com/v1/projects/digital-sol-jg33w/databases/ai-studio-shiftledger-2d514478-7ed1-43b4-b778-723b8a879c46/documents/phoneLocks"
+        private const val FIREBASE_API_KEY = "AIzaSyBn5b_5vEYOOcrlQYjelyYCTuXO5KgtfQY"
 
         @Volatile
         var isRunning: Boolean = false
@@ -244,12 +251,13 @@ class FocusGuardService : Service() {
         lockCheckFuture?.cancel(false)
 
         executor.execute {
+            val cloudOk = patchCloudPhoneLock(token, "locked", "Android Companion Focus Lock started")
             val res = postJson("$baseUrl/phone-focus/event", JSONObject().apply {
                 put("token", token)
                 put("event", "lock")
                 put("reason", "Android Companion Focus Lock started")
             })
-            if (res == PostResult.OK) {
+            if (res == PostResult.OK || cloudOk) {
                 if (isRunning && !violated) {
                     val nm = getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIFICATION_ID, buildNotification("Phone Focus Active — Lock screen allowed"))
@@ -258,7 +266,7 @@ class FocusGuardService : Service() {
             } else if (res == PostResult.REJECTED) {
                 triggerViolation("QR code expired. Generate a fresh QR on your PC.")
             } else {
-                triggerViolation("Cannot reach PC ($baseUrl). Check same Wi-Fi & Windows Firewall.")
+                triggerViolation("Cannot reach PC ($baseUrl). Check internet or Wi-Fi.")
             }
         }
 
@@ -342,19 +350,36 @@ class FocusGuardService : Service() {
         }
 
         Thread {
+            var delivered = false
+            var lastError = ""
             try {
-                if (currentBase.isNotEmpty() && currentToken.isNotEmpty()) {
-                    for (attempt in 1..12) {
-                        val res = postJson("$currentBase/phone-focus/event", JSONObject().apply {
-                            put("token", currentToken)
-                            put("event", "violation")
-                            put("reason", reason)
-                        })
-                        if (res == PostResult.OK || res == PostResult.REJECTED) break
+                if (currentToken.isNotEmpty()) {
+                    for (attempt in 1..15) {
+                        val cloudOk = patchCloudPhoneLock(currentToken, "violated", reason)
+                        val (res, errMsg) = if (currentBase.isNotEmpty()) {
+                            postJsonWithError("$currentBase/phone-focus/event", JSONObject().apply {
+                                put("token", currentToken)
+                                put("event", "violation")
+                                put("reason", reason)
+                            })
+                        } else {
+                            Pair(PostResult.NETWORK_ERROR, "")
+                        }
+                        if (cloudOk || res == PostResult.OK || res == PostResult.REJECTED) {
+                            delivered = true
+                            break
+                        }
+                        lastError = errMsg
+                        broadcastState("violated", "$reason (Syncing PC #$attempt...)")
                         try { Thread.sleep(1000) } catch (_: Exception) {}
                     }
                 }
             } finally {
+                if (delivered) {
+                    broadcastState("violated", "$reason — PC paused!")
+                } else if (lastError.isNotEmpty()) {
+                    broadcastState("violated", "$reason (PC unreachable: $lastError)")
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 releaseLocks()
                 stopSelf()
@@ -375,12 +400,67 @@ class FocusGuardService : Service() {
         stopSelf()
     }
 
-    private fun postJson(urlStr: String, body: JSONObject): PostResult {
+    private fun patchCloudPhoneLock(tok: String, status: String, reason: String): Boolean {
         return try {
+            val safeTok = java.net.URLEncoder.encode(tok, "UTF-8")
+            val urlStr =
+                "$FIRESTORE_PATCH_BASE/$safeTok?updateMask.fieldPaths=status&updateMask.fieldPaths=reason&updateMask.fieldPaths=updatedAtIso&key=$FIREBASE_API_KEY"
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 6000
-                readTimeout = 6000
+                setRequestProperty("X-HTTP-Method-Override", "PATCH")
+                connectTimeout = 5000
+                readTimeout = 5000
+                doOutput = true
+                useCaches = false
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val nowIso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }.format(java.util.Date())
+            val body = JSONObject().apply {
+                put("fields", JSONObject().apply {
+                    put("status", JSONObject().put("stringValue", status))
+                    put("reason", JSONObject().put("stringValue", reason.take(180)))
+                    put("updatedAtIso", JSONObject().put("stringValue", nowIso))
+                })
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(body.toString())
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findWifiNetwork(): Network? {
+        return runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION")
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return net
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun postJson(urlStr: String, body: JSONObject): PostResult {
+        return postJsonWithError(urlStr, body).first
+    }
+
+    private fun postJsonWithError(urlStr: String, body: JSONObject): Pair<PostResult, String> {
+        return try {
+            val url = URL(urlStr)
+            val wifiNet = findWifiNetwork()
+            val conn = ((wifiNet?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 5000
                 doOutput = true
                 useCaches = false
                 setRequestProperty("Content-Type", "application/json")
@@ -399,14 +479,14 @@ class FocusGuardService : Service() {
             conn.disconnect()
 
             if (code == 403 || responseText.contains("\"ok\":false")) {
-                PostResult.REJECTED
+                Pair(PostResult.REJECTED, "HTTP $code")
             } else if (code in 200..299) {
-                PostResult.OK
+                Pair(PostResult.OK, "")
             } else {
-                PostResult.NETWORK_ERROR
+                Pair(PostResult.NETWORK_ERROR, "HTTP $code")
             }
-        } catch (_: Exception) {
-            PostResult.NETWORK_ERROR
+        } catch (e: Exception) {
+            Pair(PostResult.NETWORK_ERROR, e.javaClass.simpleName + ": " + (e.message ?: "error"))
         }
     }
 
