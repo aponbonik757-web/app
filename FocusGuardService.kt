@@ -1,5 +1,6 @@
 package com.shiftledger.focus
 
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -14,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -32,6 +34,7 @@ class FocusGuardService : Service() {
         const val ACTION_START = "com.shiftledger.focus.START"
         const val ACTION_VIOLATION = "com.shiftledger.focus.VIOLATION"
         const val ACTION_STOP = "com.shiftledger.focus.STOP"
+        const val ACTION_ALARM_PING = "com.shiftledger.focus.ALARM_PING"
         const val ACTION_STATUS_BROADCAST = "com.shiftledger.focus.STATUS_BROADCAST"
 
         const val EXTRA_BASE_URL = "base_url"
@@ -187,6 +190,23 @@ class FocusGuardService : Service() {
                 val reason = intent.getStringExtra(EXTRA_REASON) ?: "Left ShiftLedger Focus"
                 triggerViolation(reason)
             }
+            ACTION_ALARM_PING -> {
+                if (isRunning && !violated) {
+                    acquireLocks()
+                    checkUnlockState()
+                    if (!violated) {
+                        scheduleNextAlarmPing()
+                        executor.execute {
+                            val res = postJson("$baseUrl/phone-focus/heartbeat", JSONObject().apply {
+                                put("token", token)
+                            })
+                            if (res == PostResult.REJECTED) {
+                                triggerViolation("QR session expired on PC")
+                            }
+                        }
+                    }
+                }
+            }
             ACTION_STOP -> {
                 stopGuard()
             }
@@ -266,6 +286,38 @@ class FocusGuardService : Service() {
         lockCheckFuture = executor.scheduleAtFixedRate({
             checkUnlockState()
         }, 500, 500, TimeUnit.MILLISECONDS)
+
+        scheduleNextAlarmPing()
+    }
+
+    private fun getAlarmPendingIntent(): PendingIntent {
+        val intent = Intent(this, FocusGuardService::class.java).apply {
+            action = ACTION_ALARM_PING
+        }
+        return PendingIntent.getService(
+            this,
+            2002,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun scheduleNextAlarmPing() {
+        if (!isRunning || violated) return
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val triggerAt = SystemClock.elapsedRealtime() + 20_000L
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, getAlarmPendingIntent())
+        } else {
+            am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, getAlarmPendingIntent())
+        }
+    }
+
+    private fun cancelAlarmPing() {
+        runCatching {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.cancel(getAlarmPendingIntent())
+        }
     }
 
     private fun triggerViolation(reason: String) {
@@ -274,6 +326,7 @@ class FocusGuardService : Service() {
         isRunning = false
         hasSeenLock = false
         clearSessionPrefs()
+        cancelAlarmPing()
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
 
@@ -313,6 +366,7 @@ class FocusGuardService : Service() {
         isRunning = false
         hasSeenLock = false
         clearSessionPrefs()
+        cancelAlarmPing()
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -429,6 +483,7 @@ class FocusGuardService : Service() {
             unregisterReceiver(systemLockReceiver)
         } catch (_: Exception) {
         }
+        cancelAlarmPing()
         heartbeatFuture?.cancel(false)
         lockCheckFuture?.cancel(false)
         releaseLocks()
